@@ -1,3 +1,4 @@
+
 package com.vishesh.jarvis
 
 import android.app.Activity
@@ -11,18 +12,25 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.speech.tts.TextToSpeech
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private lateinit var output: TextView
     private var tts: TextToSpeech? = null
+    private val executor = Executors.newSingleThreadExecutor()
+
+    private val apiUrl =
+        "https://script.google.com/macros/s/AKfycbzj52-QNX4bpWjmXClLr2YsAo6Z_7WDaa5qXu_tkVliQtPLWbhDoP73P--mnwiZChg2_w/exec"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         tts = TextToSpeech(this, this)
 
         val root = LinearLayout(this).apply {
@@ -40,7 +48,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         }
 
         output = TextView(this).apply {
-            text = "Hello! I am JARVIS."
+            text = "Hello! I am JARVIS. Ask me anything."
             textSize = 18f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
@@ -55,7 +63,6 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         root.addView(title)
         root.addView(output)
         root.addView(button)
-
         setContentView(root)
     }
 
@@ -89,30 +96,66 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 ?.firstOrNull()
 
             if (!spoken.isNullOrBlank()) {
-                respond(answer(spoken))
+                askGemini(spoken)
             }
         }
     }
 
-    private fun answer(message: String): String {
-        val q = message.lowercase(Locale.ROOT)
+    private fun askGemini(message: String) {
+        output.text = "JARVIS is thinking..."
 
-        return when {
-            "time" in q || "समय" in q || "kitne baje" in q ->
-                "Abhi samay hai " +
-                SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
+        executor.execute {
+            try {
+                val connection =
+                    URL(apiUrl).openConnection() as HttpURLConnection
 
-            "date" in q || "tarikh" in q ->
-                "Aaj ki date hai " +
-                SimpleDateFormat("dd MMMM yyyy", Locale.getDefault()).format(Date())
+                connection.requestMethod = "POST"
+                connection.connectTimeout = 20000
+                connection.readTimeout = 30000
+                connection.doOutput = true
+                connection.setRequestProperty(
+                    "Content-Type", "application/json; charset=UTF-8"
+                )
 
-            "your name" in q || "tumhara naam" in q ->
-                "I am JARVIS, your personal assistant."
+                val request = JSONObject()
+                    .put("message", message)
+                    .toString()
 
-            "hello" in q || "hi" in q || "namaste" in q ->
-                "Hello! Main JARVIS hoon. Bataiye kya help karun?"
+                connection.outputStream.use {
+                    it.write(request.toByteArray(Charsets.UTF_8))
+                }
 
-            else -> "Aapne kaha: $message"
+                val responseCode = connection.responseCode
+                val stream = if (responseCode in 200..299) {
+                    connection.inputStream
+                } else {
+                    connection.errorStream
+                }
+
+                val responseText = stream.bufferedReader().use {
+                    it.readText()
+                }
+
+                connection.disconnect()
+
+                val json = JSONObject(responseText)
+                val reply = json
+                    .getJSONArray("candidates")
+                    .getJSONObject(0)
+                    .getJSONObject("content")
+                    .getJSONArray("parts")
+                    .getJSONObject(0)
+                    .getString("text")
+
+                runOnUiThread {
+                    respond(reply)
+                }
+
+            } catch (e: Exception) {
+                runOnUiThread {
+                    respond("Sorry, Gemini se connection nahi ho paya. Internet aur API setup check karein.")
+                }
+            }
         }
     }
 
@@ -128,13 +171,14 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("en", "IN")
+            tts?.language = Locale("hi", "IN")
         }
     }
 
     override fun onDestroy() {
         tts?.stop()
         tts?.shutdown()
+        executor.shutdown()
         super.onDestroy()
     }
 }
