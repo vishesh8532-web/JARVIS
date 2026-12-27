@@ -15,8 +15,6 @@ import android.speech.tts.TextToSpeech
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -31,6 +29,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         tts = TextToSpeech(this, this)
 
         val root = LinearLayout(this).apply {
@@ -63,6 +62,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         root.addView(title)
         root.addView(output)
         root.addView(button)
+
         setContentView(root)
     }
 
@@ -106,41 +106,111 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
         executor.execute {
             try {
-                val connection =
-                    URL(apiUrl).openConnection() as HttpURLConnection
-
-                connection.requestMethod = "POST"
-                connection.connectTimeout = 20000
-                connection.readTimeout = 30000
-                connection.doOutput = true
-                connection.setRequestProperty(
-                    "Content-Type", "application/json; charset=UTF-8"
-                )
-
-                val request = JSONObject()
+                val requestBody = JSONObject()
                     .put("message", message)
                     .toString()
 
-                connection.outputStream.use {
-                    it.write(request.toByteArray(Charsets.UTF_8))
+                var currentUrl = apiUrl
+                var method = "POST"
+                var body: String? = requestBody
+                var responseText = ""
+                var responseCode = 0
+
+                for (attempt in 0..5) {
+                    val connection =
+                        (URL(currentUrl).openConnection() as HttpURLConnection)
+
+                    connection.instanceFollowRedirects = false
+                    connection.requestMethod = method
+                    connection.connectTimeout = 20000
+                    connection.readTimeout = 45000
+
+                    if (method == "POST") {
+                        connection.doOutput = true
+                        connection.setRequestProperty(
+                            "Content-Type",
+                            "application/json; charset=UTF-8"
+                        )
+
+                        connection.outputStream.use {
+                            it.write(body!!.toByteArray(Charsets.UTF_8))
+                        }
+                    }
+
+                    responseCode = connection.responseCode
+
+                    if (responseCode in 300..399) {
+                        val location =
+                            connection.getHeaderField("Location")
+
+                        connection.disconnect()
+
+                        if (location.isNullOrBlank()) {
+                            throw Exception("Redirect location missing")
+                        }
+
+                        currentUrl = URL(URL(currentUrl), location).toString()
+
+                        if (responseCode == 302 || responseCode == 303) {
+                            method = "GET"
+                            body = null
+                        }
+
+                        continue
+                    }
+
+                    val stream = if (responseCode in 200..299) {
+                        connection.inputStream
+                    } else {
+                        connection.errorStream
+                    }
+
+                    responseText = stream?.bufferedReader()?.use {
+                        it.readText()
+                    } ?: ""
+
+                    connection.disconnect()
+                    break
                 }
 
-                val responseCode = connection.responseCode
-                val stream = if (responseCode in 200..299) {
-                    connection.inputStream
-                } else {
-                    connection.errorStream
-                }
+                if (responseCode !in 200..299) {
+                    val errorJson = try {
+                        JSONObject(responseText)
+                    } catch (e: Exception) {
+                        null
+                    }
 
-                val responseText = stream.bufferedReader().use {
-                    it.readText()
-                }
+                    val errorMessage = errorJson
+                        ?.optJSONObject("error")
+                        ?.optString("message")
 
-                connection.disconnect()
+                    throw Exception(
+                        "HTTP $responseCode: " +
+                            (errorMessage ?: responseText.take(500))
+                    )
+                }
 
                 val json = JSONObject(responseText)
-                val reply = json
-                    .getJSONArray("candidates")
+
+                if (json.has("error")) {
+                    val error = json.optJSONObject("error")
+                    throw Exception(
+                        error?.optString("message")
+                            ?: json.optString("error")
+                    )
+                }
+
+                val candidates = json.optJSONArray("candidates")
+                    ?: throw Exception(
+                        "Gemini response has no candidates: " +
+                            responseText.take(500)
+                    )
+
+                if (candidates.length() == 0) {
+                    throw Exception("Gemini returned an empty response")
+                }
+
+                val reply = candidates
                     .getJSONObject(0)
                     .getJSONObject("content")
                     .getJSONArray("parts")
@@ -152,8 +222,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 }
 
             } catch (e: Exception) {
+                val errorMessage =
+                    e.message ?: "Unknown connection error"
+
                 runOnUiThread {
-                    respond("Sorry, Gemini se connection nahi ho paya. Internet aur API setup check karein.")
+                    respond("JARVIS Error: $errorMessage")
                 }
             }
         }
@@ -161,6 +234,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private fun respond(message: String) {
         output.text = message
+
         tts?.speak(
             message,
             TextToSpeech.QUEUE_FLUSH,
